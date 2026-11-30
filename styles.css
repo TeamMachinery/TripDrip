@@ -428,3 +428,25 @@ svg { width: 22px; height: 22px; flex: none; }
 .dialog-btns button:active { background: var(--field); }
 .dialog-btns .danger { color: var(--danger); font-weight: 600; }
 .dialog-btns .strong { font-weight: 600; }
+
+/* ---------- Podkategorije ---------- */
+.exp-sub { font-weight: 400; color: var(--muted); }
+.stat-row.link { color: inherit; padding-right: 10px; }
+.stat-row.link:active { background: var(--field); }
+.stat-row.link > svg { width: 18px; height: 18px; flex: none; color: var(--muted); opacity: .6; margin-left: -6px; }
+.stat-row .chev-space { width: 12px; flex: none; margin-left: -6px; }
+.stat-row:has(.chev-space) { padding-right: 10px; }
+.stat-name small { display: block; font-size: 13px; color: var(--muted); }
+.srow.sub .srow-main { padding-left: 46px; }
+.srow.sub .swatch { width: 14px; height: 14px; }
+.srow.sub .sname { font-size: 15px; }
+.srow + .srow.sub::before, .srow.sub + .btn-row::before { left: 76px; }
+.btn-row.sub-add { padding: 10px 16px 10px 44px; font-size: 15px; gap: 6px; }
+.btn-row.sub-add svg { width: 17px; height: 17px; }
+.srow + .btn-row.sub-add::before { left: 76px; }
+.btn-row.sub-add + .srow::before { left: 16px; }
+.back-label { max-width: 40vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.form .group .srow { min-height: 44px; }
+.form .group .srow-main { padding-top: 6px; padding-bottom: 6px; }
+.parent-name { flex: 1; display: flex; align-items: center; gap: 10px; font-weight: 500; }
+.parent-name .swatch { width: 14px; height: 14px; }

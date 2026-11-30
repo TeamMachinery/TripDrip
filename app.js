@@ -7,7 +7,7 @@
    ========================================================= */
 
 const STORE_KEY = 'tripdrip-data';
-const APP_VERSION = '1.1';
+const APP_VERSION = '1.2';
 
 const PALETTE = [
   '#F07A6A', '#F29E5C', '#F5C84C', '#C5DD5E', '#7FCB76', '#5FCFC0',
@@ -148,7 +148,23 @@ const obj = (v) => v && typeof v === 'object' && !Array.isArray(v);
 
 function cleanCategory(c) {
   if (!obj(c) || !isId(c.id)) return null;
-  return { id: c.id, name: text(c.name, 40) || 'Kategorija', color: RE_HEX.test(c.color) ? c.color : UNKNOWN_CAT.color, ...(c.archived ? { archived: true } : {}) };
+  return {
+    id: c.id, name: text(c.name, 40) || 'Kategorija', color: RE_HEX.test(c.color) ? c.color : UNKNOWN_CAT.color,
+    ...(isId(c.parentId) && c.parentId !== c.id ? { parentId: c.parentId } : {}),
+    ...(c.archived ? { archived: true } : {}),
+  };
+}
+
+/** Podkategorije smiju biti samo jednu razinu ispod glavne kategorije */
+function fixParents(cats) {
+  const byId = new Map(cats.map((c) => [c.id, c]));
+  for (const c of cats) {
+    const p = c.parentId && byId.get(c.parentId);
+    if (c.parentId && (!p || p.parentId)) delete c.parentId;
+  }
+  // podkategorija obrisane glavne kategorije ostaje u arhivi
+  for (const c of cats) if (c.parentId && byId.get(c.parentId).archived) c.archived = true;
+  return cats;
 }
 
 function cleanTrip(t) {
@@ -187,7 +203,7 @@ function cleanExpense(e) {
 }
 
 function normalize(d) {
-  const cats = arr(d?.categories).map(cleanCategory).filter(Boolean);
+  const cats = fixParents(arr(d?.categories).map(cleanCategory).filter(Boolean));
   const set = obj(d?.settings) ? d.settings : {};
   const s = {
     v: DATA_VERSION,
@@ -219,7 +235,25 @@ let state = load();
 if (!state) state = normalize(null);
 save(); // spremi i eventualnu migraciju
 
+/** Boja pomaknuta prema bijeloj (t > 0) ili crnoj (t < 0) */
+function shade(hex, t) {
+  const n = parseInt(hex.slice(1), 16);
+  const to = t > 0 ? 255 : 0, k = Math.abs(t);
+  const ch = (v) => Math.round(v + (to - v) * k).toString(16).padStart(2, '0');
+  return `#${ch((n >> 16) & 255)}${ch((n >> 8) & 255)}${ch(n & 255)}`;
+}
+/** Podkategorije dobivaju nijansu boje glavne kategorije (prema redoslijedu) */
+function syncSubColors() {
+  // redom: malo svjetlije, malo tamnije, pa sve dalje od glavne boje
+  const shades = [0.2, -0.16, 0.4, -0.3, 0.55, -0.42, 0.68, -0.52, 0.1, -0.08, 0.3, -0.24];
+  const cats = state.categories;
+  for (const m of cats.filter((c) => !c.parentId)) {
+    cats.filter((c) => c.parentId === m.id).forEach((c, i) => { c.color = shade(m.color, shades[i % shades.length]); });
+  }
+}
+
 function save() {
+  syncSubColors();
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify(state));
   } catch (e) {
@@ -230,6 +264,23 @@ function save() {
 const tripById = (id) => state.trips.find((t) => t.id === id);
 const catById = (id) => state.categories.find((c) => c.id === id) || UNKNOWN_CAT;
 const activeCats = () => state.categories.filter((c) => !c.archived);
+/** Glavne kategorije (bez nadređene) */
+const mainCats = () => state.categories.filter((c) => !c.parentId);
+const activeMains = () => activeCats().filter((c) => !c.parentId);
+const subsOf = (id) => state.categories.filter((c) => c.parentId === id);
+const activeSubsOf = (id) => subsOf(id).filter((c) => !c.archived);
+/** Glavna kategorija troška ('' ako kategorija ne postoji) */
+function mainIdOf(catId) {
+  const c = state.categories.find((x) => x.id === catId);
+  return c ? c.parentId || c.id : '';
+}
+/** Za prikaz troška: { main, sub } */
+function catPair(catId) {
+  const c = state.categories.find((x) => x.id === catId);
+  if (!c) return { main: UNKNOWN_CAT, sub: null };
+  return c.parentId ? { main: catById(c.parentId), sub: c } : { main: c, sub: null };
+}
+const catLabel = (catId) => { const { main, sub } = catPair(catId); return sub ? `${main.name} · ${sub.name}` : main.name; };
 const tripExpenses = (id) => state.expenses.filter((e) => e.tripId === id);
 const sum = (list) => list.reduce((s, e) => s + e.amount, 0);
 
@@ -285,33 +336,50 @@ function transfers(trip) {
 
 /* ---------------- Router ---------------- */
 let viewKey = '';
-let homeScroll = 0;
+const scrollMem = new Map(); // položaj ekrana za povratak (početni, statistika…)
+
+/* Statistika po kategoriji: #/t/<putovanje>/stats/<kategorija>[/<podkategorija>]
+   "-" znači "bez kategorije" odnosno "bez podkategorije". */
+const catToken = (id) => encodeURIComponent(id || '-');
+const fromToken = (t) => (t === '-' ? '' : decodeURIComponent(t));
+const statsHref = (tripId, catId, subId) =>
+  `#/t/${encodeURIComponent(tripId)}/stats${catId !== undefined ? '/' + catToken(catId) : ''}${subId !== undefined ? '/' + catToken(subId) : ''}`;
 
 function parseHash() {
-  const [view, id, sub] = (location.hash.slice(1) || '/').split('/').filter(Boolean);
-  if (view === 't' && id) return { name: 'trip', id: decodeURIComponent(id), tab: ['stats', 'split'].includes(sub) ? sub : 'list' };
+  const [view, id, sub, cat, subcat] = (location.hash.slice(1) || '/').split('/').filter(Boolean);
+  if (view === 't' && id) {
+    const r = { name: 'trip', id: decodeURIComponent(id), tab: ['stats', 'split'].includes(sub) ? sub : 'list' };
+    if (r.tab === 'stats' && cat) {
+      r.cat = fromToken(cat);
+      if (subcat) r.sub = fromToken(subcat);
+    }
+    return r;
+  }
   if (view === 'settings') return { name: 'settings' };
   return { name: 'home' };
 }
 
 function render() {
   const r = parseHash();
-  const key = r.name + (r.id || '') + (r.tab || '');
+  const key = [r.name, r.id, r.tab, r.cat, r.sub].filter((x) => x !== undefined).join('|');
   const same = key === viewKey;
   const y = window.scrollY;
-  if (viewKey === 'home' && !same) homeScroll = y;
+  if (!same && viewKey) scrollMem.set(viewKey, y);
 
   if (r.name === 'trip') {
     const trip = tripById(r.id);
     if (!trip) return location.replace('#/');
-    renderTrip(trip, r.tab);
+    if (r.cat !== undefined) renderCategory(trip, r.cat, r.sub);
+    else renderTrip(trip, r.tab);
   } else if (r.name === 'settings') {
     renderSettings();
   } else {
     renderHome();
   }
 
-  window.scrollTo(0, same ? y : key === 'home' ? homeScroll : 0);
+  // Povratak na prethodni ekran (npr. iz kategorije na statistiku) vraća i položaj
+  const back = key === 'home' || (viewKey.startsWith(key + '|'));
+  window.scrollTo(0, same ? y : back ? scrollMem.get(key) || 0 : 0);
   viewKey = key;
 }
 
@@ -403,6 +471,18 @@ function expensesView(trip, exps, total) {
   const end = trip.end || trip.start;
   const days = today >= trip.start && today < end ? daysDiff(trip.start, today) + 1 : tripDays(trip);
 
+  return `
+    <div class="summary">
+      <div class="sum-label">Ukupno</div>
+      <div class="sum-total">${money(total)}</div>
+      <div class="sum-sub">${exps.length} ${plural(exps.length, 'trošak', 'troška', 'troškova')} · ${money(Math.round(total / days))} / dan</div>
+    </div>
+    ${dayGroups(trip, exps)}`;
+}
+
+/** Troškovi grupirani po danima, najnoviji prvi */
+function dayGroups(trip, exps) {
+  const end = trip.end || trip.start;
   const byDate = new Map();
   for (const e of exps) {
     if (!byDate.has(e.date)) byDate.set(e.date, []);
@@ -410,13 +490,7 @@ function expensesView(trip, exps, total) {
   }
   const dates = [...byDate.keys()].sort((a, b) => b.localeCompare(a));
 
-  return `
-    <div class="summary">
-      <div class="sum-label">Ukupno</div>
-      <div class="sum-total">${money(total)}</div>
-      <div class="sum-sub">${exps.length} ${plural(exps.length, 'trošak', 'troška', 'troškova')} · ${money(Math.round(total / days))} / dan</div>
-    </div>
-    ${dates.map((date) => {
+  return `${dates.map((date) => {
       const list = byDate.get(date).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
       const inTrip = date >= trip.start && date <= end;
       const dayNo = inTrip ? daysDiff(trip.start, date) + 1 : 0;
@@ -426,11 +500,11 @@ function expensesView(trip, exps, total) {
           <span>${money(sum(list))}</span>
         </div>
         <div class="group">${list.map((e) => {
-          const c = catById(e.categoryId);
+          const { main, sub } = catPair(e.categoryId);
           return `<button class="exp" data-act="editExpense" data-id="${e.id}">
-            <span class="cat-dot" style="background:${c.color}"></span>
+            <span class="cat-dot" style="background:${main.color}"></span>
             <span class="exp-text">
-              <span class="exp-cat">${esc(c.name)}</span>
+              <span class="exp-cat">${esc(main.name)}${sub ? ` <span class="exp-sub">· ${esc(sub.name)}</span>` : ''}</span>
               ${e.note ? `<span class="exp-note">${esc(e.note)}</span>` : ''}
             </span>
             <span class="exp-amt">${money(e.amount)}</span>
@@ -524,29 +598,109 @@ function splitView(trip) {
 function statsView(trip, exps, total) {
   const sums = new Map();
   for (const e of exps) {
-    const id = state.categories.some((c) => c.id === e.categoryId) ? e.categoryId : '';
+    const id = mainIdOf(e.categoryId);
     sums.set(id, (sums.get(id) || 0) + e.amount);
   }
-  const cats = state.categories.filter((c) => !c.archived || sums.get(c.id));
+  const cats = mainCats().filter((c) => !c.archived || sums.get(c.id));
   if (sums.get('')) cats.push(UNKNOWN_CAT);
   const rows = cats
     .map((c, i) => ({ c, i, amount: sums.get(c.id) || 0 }))
+    .filter((r) => r.amount > 0) // kategorije bez troškova se ne prikazuju
     .sort((a, b) => b.amount - a.amount || a.i - b.i);
 
-  const pct = (a) => (total ? Math.round((a / total) * 100) : 0);
-
+  if (!(total > 0)) return '<p class="empty">Još nema troškova za statistiku.</p>';
   return `
-    ${total > 0 ? `<div class="pie-wrap">${pieChart(rows, total)}</div>` : `<p class="empty">Još nema troškova za statistiku.</p>`}
-    <div class="stat-table">
-      <div class="stat-head"><span>${esc(trip.name)}</span><span>${money(total)}</span></div>
-      ${rows.map((r) => `
-        <div class="stat-row">
-          <span class="badge" style="background:${r.c.color};color:${textOn(r.c.color)}">${pct(r.amount)}%</span>
-          <span class="stat-name">${esc(r.c.name)}</span>
-          <span class="stat-amt">${money(r.amount)}</span>
-        </div>`).join('')}
-    </div>
+    <div class="pie-wrap">${pieChart(rows, total)}</div>
+    ${statTable(esc(trip.name), total, rows, (r) => statsHref(trip.id, r.c.id))}
+    <p class="hint">Dodirni kategoriju za podkategorije i popis troškova.</p>
     ${personStats(trip, exps, total)}`;
+}
+
+/** Tablica postotaka; redovi s poveznicom vode na detalje */
+function statTable(title, total, rows, hrefOf) {
+  const pct = (a) => (total ? Math.round((a / total) * 100) : 0);
+  return `
+    <div class="stat-table">
+      <div class="stat-head"><span>${title}</span><span>${money(total)}</span></div>
+      ${rows.map((r) => {
+        const href = hrefOf(r);
+        const inner = `
+          <span class="badge" style="background:${r.c.color};color:${textOn(r.c.color)}">${pct(r.amount)}%</span>
+          <span class="stat-name">${esc(r.c.name)}${r.note ? `<small>${esc(r.note)}</small>` : ''}</span>
+          <span class="stat-amt">${money(r.amount)}</span>`;
+        return href
+          ? `<a class="stat-row link" href="${href}">${inner}${ICON.right}</a>`
+          : `<div class="stat-row">${inner}<span class="chev-space"></span></div>`;
+      }).join('')}
+    </div>`;
+}
+
+/* ---------------- Statistika: jedna kategorija ---------------- */
+function renderCategory(trip, catId, subId) {
+  const exps = tripExpenses(trip.id);
+  const main = catId ? state.categories.find((c) => c.id === catId && !c.parentId) : UNKNOWN_CAT;
+  if (!main) return location.replace(statsHref(trip.id));
+  const inMain = exps.filter((e) => mainIdOf(e.categoryId) === (main.id || ''));
+  const subs = main.id ? subsOf(main.id) : [];
+
+  let title, back, backLabel, body, list, preset;
+
+  if (subId === undefined && subs.length) {
+    // Glavna kategorija s podkategorijama: torta i tablica podkategorija
+    const total = sum(inMain);
+    const sums = new Map();
+    for (const e of inMain) {
+      const id = e.categoryId === main.id ? '' : e.categoryId;
+      sums.set(id, (sums.get(id) || 0) + e.amount);
+    }
+    const rows = subs.map((c, i) => ({ c, i, amount: sums.get(c.id) || 0 }))
+      .filter((r) => r.amount > 0); // podkategorije bez troškova se ne prikazuju
+    if (sums.get('')) {
+      rows.push({ c: { id: '', name: 'Ostalo', color: main.color }, i: rows.length, amount: sums.get(''), note: 'Bez podkategorije' });
+    }
+    rows.sort((a, b) => b.amount - a.amount || a.i - b.i);
+    title = main.name;
+    back = statsHref(trip.id);
+    backLabel = 'Statistika';
+    preset = main.id;
+    body = `
+      <div class="subtitle">${money(total)} · ${inMain.length} ${plural(inMain.length, 'trošak', 'troška', 'troškova')}</div>
+      ${total > 0 ? `
+      <div class="pie-wrap">${pieChart(rows, total)}</div>
+      ${statTable(esc(main.name), total, rows, (r) => statsHref(trip.id, main.id, r.c.id))}
+      <p class="hint">Dodirni podkategoriju za popis troškova.</p>` : '<p class="empty">U ovoj kategoriji još nema troškova.</p>'}`;
+  } else {
+    // Popis troškova: kategorija bez podkategorija ili jedna podkategorija
+    if (subId === undefined) {
+      list = inMain;
+      title = main.name;
+      back = statsHref(trip.id);
+      backLabel = 'Statistika';
+      preset = main.id;
+    } else {
+      const sub = subId ? subs.find((c) => c.id === subId) : null;
+      if (subId && !sub) return location.replace(statsHref(trip.id, main.id));
+      list = inMain.filter((e) => e.categoryId === (sub ? sub.id : main.id));
+      title = sub ? sub.name : 'Ostalo';
+      back = statsHref(trip.id, main.id);
+      backLabel = main.name;
+      preset = sub ? sub.id : main.id;
+    }
+    const total = sum(list);
+    body = `
+      <div class="subtitle">${subId !== undefined ? `${esc(main.name)}${subId ? '' : ' bez podkategorije'} · ` : ''}${money(total)} · ${list.length} ${plural(list.length, 'trošak', 'troška', 'troškova')}</div>
+      ${list.length ? dayGroups(trip, list) : '<p class="empty">Ovdje više nema troškova.</p>'}`;
+  }
+
+  $app.innerHTML = `
+    <header class="topbar">
+      <a class="text-btn" href="${back}">${ICON.left}<span class="back-label">${esc(backLabel)}</span></a>
+      <div class="topbar-title"></div>
+      <span></span>
+    </header>
+    <h1 class="large-title">${esc(title)}</h1>
+    ${body}
+    <button class="fab" data-act="newExpense" data-cat="${esc(preset || '')}" aria-label="Novi trošak">${ICON.plus}</button>`;
 }
 
 let statsPerson = ''; // odabrana osoba u statistici
@@ -559,7 +713,7 @@ function personStats(trip, exps, total) {
   const unassigned = new Map();
   const add = (m, catId, c) => m.set(catId, (m.get(catId) || 0) + c);
   for (const e of exps) {
-    const catId = state.categories.some((c) => c.id === e.categoryId) ? e.categoryId : '';
+    const catId = mainIdOf(e.categoryId);
     const parts = !ids.has(e.paidBy) ? []
       : e.shares ? Object.entries(e.shares).filter(([id]) => ids.has(id))
       : (e.split || []).some((id) => ids.has(id)) ? splitShares(e.amount, e.split.filter((id) => ids.has(id))) : [];
@@ -569,7 +723,7 @@ function personStats(trip, exps, total) {
 
   const table = (key, title, color, sums) => {
     const sub = [...sums.values()].reduce((x, y) => x + y, 0);
-    const rows = [...state.categories, UNKNOWN_CAT]
+    const rows = [...mainCats(), UNKNOWN_CAT]
       .map((c, i) => ({ c, i, amount: sums.get(c.id) || 0 }))
       .filter((r) => r.amount > 0)
       .sort((x, y) => y.amount - x.amount || x.i - y.i);
@@ -672,7 +826,16 @@ function pieChart(rows, total) {
 
 /* ---------------- Postavke ---------------- */
 function renderSettings() {
-  const cats = activeCats();
+  const mains = activeMains();
+  const row = (c, i, n, isSub) => `<div class="srow${isSub ? ' sub' : ''}">
+      <button class="srow-main" data-act="editCat" data-id="${c.id}">
+        <span class="swatch" style="background:${c.color}"></span>
+        <span class="sname">${esc(c.name)}</span>
+      </button>
+      <button class="icon-btn" data-act="moveCat" data-id="${c.id}" data-dir="-1" aria-label="Pomakni gore" ${i === 0 ? 'disabled' : ''}>${ICON.up}</button>
+      <button class="icon-btn" data-act="moveCat" data-id="${c.id}" data-dir="1" aria-label="Pomakni dolje" ${i === n - 1 ? 'disabled' : ''}>${ICON.down}</button>
+      <button class="icon-btn danger" data-act="deleteCat" data-id="${c.id}" aria-label="Obriši">${ICON.trash}</button>
+    </div>`;
 
   $app.innerHTML = `
     <header class="topbar">
@@ -683,19 +846,14 @@ function renderSettings() {
 
     <div class="group-title">Kategorije</div>
     <div class="group">
-      ${cats.map((c, i) => {
-        return `<div class="srow">
-          <button class="srow-main" data-act="editCat" data-id="${c.id}">
-            <span class="swatch" style="background:${c.color}"></span>
-            <span class="sname">${esc(c.name)}</span>
-          </button>
-          <button class="icon-btn" data-act="moveCat" data-id="${c.id}" data-dir="-1" aria-label="Pomakni gore" ${i === 0 ? 'disabled' : ''}>${ICON.up}</button>
-          <button class="icon-btn" data-act="moveCat" data-id="${c.id}" data-dir="1" aria-label="Pomakni dolje" ${i === cats.length - 1 ? 'disabled' : ''}>${ICON.down}</button>
-          <button class="icon-btn danger" data-act="deleteCat" data-id="${c.id}" aria-label="Obriši">${ICON.trash}</button>
-        </div>`;
+      ${mains.map((c, i) => {
+        const subs = activeSubsOf(c.id);
+        return row(c, i, mains.length, false)
+          + subs.map((s, j) => row(s, j, subs.length, true)).join('')
+          + (subs.length ? `<button class="btn-row sub-add" data-act="newSubCat" data-id="${c.id}">${ICON.plus} Podkategorija</button>` : '');
       }).join('')}
     </div>
-    <p class="hint">Novu kategoriju dodaješ s + gore desno. Dodirni kategoriju da joj promijeniš ime ili boju. Strelicama mijenjaš redoslijed u kojem se nude pri unosu troška.</p>
+    <p class="hint">Novu kategoriju dodaješ s + gore desno. Za podkategorije (npr. Hrana → Restorani) dodirni glavnu kategoriju pa „Dodaj podkategoriju”. Dodirni kategoriju i da joj promijeniš ime ili boju. Strelicama mijenjaš redoslijed u kojem se nude pri unosu troška.</p>
 
     <div class="group-title">Izgled</div>
     <div class="group">
@@ -844,9 +1002,24 @@ async function deleteTrip() {
 }
 
 /* ---------------- Trošak: unos / uređivanje ---------------- */
-function expenseSheet(tripId, exp) {
-  const e = exp || { date: todayISO(), amount: null, categoryId: '', note: '' };
-  const cats = state.categories.filter((c) => !c.archived || c.id === e.categoryId);
+/** Čipovi podkategorija za odabranu glavnu kategoriju */
+function subChips(mainId, selId) {
+  const subs = mainId ? subsOf(mainId).filter((c) => !c.archived || c.id === selId) : [];
+  if (!subs.length) return '';
+  return `
+    <div class="group-title">Podkategorija</div>
+    <div class="chips">${subs.map((c) => `
+      <button type="button" class="chip${c.id === selId ? ' on' : ''}" data-act="pickSub" data-id="${c.id}" style="--c:${c.color}">
+        <i></i>${esc(c.name)}
+      </button>`).join('')}
+    </div>`;
+}
+
+function expenseSheet(tripId, exp, presetCat = '') {
+  const e = exp || { date: todayISO(), amount: null, categoryId: state.categories.some((c) => c.id === presetCat && !c.archived) ? presetCat : '', note: '' };
+  const selMain = mainIdOf(e.categoryId);
+  const selSub = selMain && selMain !== e.categoryId ? e.categoryId : '';
+  const cats = mainCats().filter((c) => !c.archived || c.id === selMain);
   const trip = tripById(tripId);
   const people = trip.people;
   const splitOn = people.length >= 2;
@@ -892,11 +1065,12 @@ function expenseSheet(tripId, exp) {
         <label class="field amount"><span>Iznos</span><b>€</b><input name="amount" inputmode="decimal" placeholder="0,00" value="${e.amount != null ? amountInput(e.amount) : ''}" enterkeyhint="done"></label>
       </div>
       <div class="group-title">Kategorija</div>
-      <div class="chips">${cats.map((c) => `
-        <button type="button" class="chip${c.id === e.categoryId ? ' on' : ''}" data-act="pickCat" data-id="${c.id}" style="--c:${c.color}">
+      <div class="chips main-cats">${cats.map((c) => `
+        <button type="button" class="chip${c.id === selMain ? ' on' : ''}" data-act="pickCat" data-id="${c.id}" style="--c:${c.color}">
           <i></i>${esc(c.name)}
         </button>`).join('')}
       </div>
+      <div class="sub-cats">${subChips(selMain, selSub)}</div>
       <input type="hidden" name="categoryId" value="${e.categoryId || ''}">
       ${splitHtml}
       <div class="form-group">
@@ -1064,20 +1238,37 @@ async function undoSettle() {
 }
 
 /* ---------------- Kategorije ---------------- */
-function categorySheet(cat) {
-  const used = new Set(activeCats().map((c) => c.color));
-  const color = cat?.color || PALETTE.find((p) => !used.has(p)) || PALETTE[0];
+/** Prva boja iz palete koju još ne koristi nijedna od zadanih kategorija */
+function freeColor(cats, avoid = []) {
+  const used = new Set([...cats.map((c) => c.color), ...avoid]);
+  return PALETTE.find((p) => !used.has(p)) || PALETTE.find((p) => !avoid.includes(p)) || PALETTE[0];
+}
+
+function categorySheet(cat, parentId = '') {
+  // Glavna kategorija ostaje glavna, a podkategorija ostaje u svojoj glavnoj kategoriji
+  const parent = cat ? cat.parentId || '' : parentId;
+  const main = parent ? catById(parent) : null;
+  const color = cat?.color || freeColor(activeMains());
   const el = openSheet(`
-    ${sheetHead(cat ? 'Uredi kategoriju' : 'Nova kategorija', 'saveCat')}
+    ${sheetHead(cat ? (parent ? 'Uredi podkategoriju' : 'Uredi kategoriju') : (parent ? 'Nova podkategorija' : 'Nova kategorija'), 'saveCat')}
     <form class="form" data-submit="saveCat" autocomplete="off">
       <div class="form-group">
-        <label class="field"><span>Naziv</span><input name="name" value="${esc(cat?.name || '')}" placeholder="npr. Ulaznice" maxlength="40" enterkeyhint="done"></label>
+        ${main ? `<div class="field"><span>Kategorija</span><b class="parent-name"><i class="swatch" style="background:${main.color}"></i>${esc(main.name)}</b></div>` : ''}
+        <label class="field"><span>Naziv</span><input name="name" value="${esc(cat?.name || '')}" placeholder="${parent ? 'npr. Restorani' : 'npr. Ulaznice'}" maxlength="40" enterkeyhint="done"></label>
       </div>
+      <input type="hidden" name="parentId" value="${parent}">
+      ${main ? `<p class="hint">Boja podkategorije je nijansa boje kategorije ${esc(main.name)}, pa se na grafikonu podkategorije lako razlikuju.</p>` : `
       <div class="group-title">Boja</div>
       <div class="palette">${PALETTE.map((p) => `
         <button type="button" class="color${p === color ? ' on' : ''}" data-act="pickColor" data-color="${p}" style="background:${p}" aria-label="Boja ${p}">${ICON.check}</button>`).join('')}
       </div>
-      <input type="hidden" name="color" value="${color}">
+      <input type="hidden" name="color" value="${color}">`}
+      ${cat && !parent ? `
+      <div class="group-title">Podkategorije</div>
+      <div class="group">
+        ${activeSubsOf(cat.id).map((s) => `<div class="srow"><span class="srow-main"><span class="swatch" style="background:${s.color}"></span><span class="sname">${esc(s.name)}</span></span></div>`).join('')}
+        <button type="button" class="btn-row" data-act="newSubCat" data-id="${cat.id}">${ICON.plus} Dodaj podkategoriju</button>
+      </div>` : ''}
     </form>`, { type: 'cat', id: cat?.id });
   if (!cat) el.querySelector('[name=name]').focus({ preventScroll: true });
 }
@@ -1085,12 +1276,15 @@ function categorySheet(cat) {
 function saveCat() {
   const f = $sheet.querySelector('form');
   const name = f.name.value.trim();
-  const color = f.color.value;
-  if (!name) { toast('Upiši naziv kategorije'); return f.name.focus(); }
-  const clash = activeCats().find((c) => c.id !== sheetCtx.id && c.name.toLocaleLowerCase('hr') === name.toLocaleLowerCase('hr'));
-  if (clash) { toast('Ta kategorija već postoji'); return; }
+  const parentId = f.parentId.value;
+  const color = parentId ? catById(parentId).color : f.color.value; // podkategoriji boju određuje syncSubColors
+  if (!name) { toast(parentId ? 'Upiši naziv podkategorije' : 'Upiši naziv kategorije'); return f.name.focus(); }
+  // Isti naziv smije postojati pod različitim glavnim kategorijama
+  const clash = activeCats().find((c) => c.id !== sheetCtx.id && (c.parentId || '') === parentId
+    && c.name.toLocaleLowerCase('hr') === name.toLocaleLowerCase('hr'));
+  if (clash) { toast(parentId ? 'Ta podkategorija već postoji' : 'Ta kategorija već postoji'); return; }
   if (sheetCtx.id) Object.assign(catById(sheetCtx.id), { name, color });
-  else state.categories.push({ id: uid(), name, color });
+  else state.categories.push({ id: uid(), name, color, ...(parentId ? { parentId } : {}) });
   save();
   closeSheet();
   render();
@@ -1098,18 +1292,29 @@ function saveCat() {
 
 async function deleteCat(id) {
   const c = catById(id);
-  const n = state.expenses.filter((e) => e.categoryId === id).length;
-  const ok = await confirmDialog(`Obrisati kategoriju „${c.name}”?`,
-    n ? `Koristi se u ${n} ${plural(n, 'trošku', 'troška', 'troškova')}. Ti troškovi ostaju i dalje se vide u statistici, ali kategorija se više neće nuditi za nove unose.` : '');
+  const subs = subsOf(id);
+  const ids = new Set([id, ...subs.map((s) => s.id)]);
+  const n = state.expenses.filter((e) => ids.has(e.categoryId)).length;
+  const activeSubs = subs.filter((s) => !s.archived).length;
+  const what = c.parentId ? 'podkategoriju' : 'kategoriju';
+  const msg = [
+    activeSubs ? `Obrisat će se i ${activeSubs} ${plural(activeSubs, 'podkategorija', 'podkategorije', 'podkategorija')}.` : '',
+    n ? `Koristi se u ${n} ${plural(n, 'trošku', 'troška', 'troškova')}. Ti troškovi ostaju i dalje se vide u statistici, ali se ${activeSubs ? 'ove kategorije' : `ova ${c.parentId ? 'podkategorija' : 'kategorija'}`} više neće nuditi za nove unose.` : '',
+  ].filter(Boolean).join(' ');
+  const ok = await confirmDialog(`Obrisati ${what} „${c.name}”?`, msg);
   if (!ok) return;
-  if (n) c.archived = true;
-  else state.categories = state.categories.filter((x) => x.id !== id);
+  // Korištene kategorije idu u arhivu (zbog statistike), nekorištene se brišu
+  const usedIds = new Set(state.expenses.map((e) => e.categoryId));
+  const keep = (x) => usedIds.has(x.id) || (x.id === id && subs.some((s) => usedIds.has(s.id)));
+  state.categories = state.categories.filter((x) => !ids.has(x.id) || keep(x));
+  for (const x of state.categories) if (ids.has(x.id)) x.archived = true;
   save();
   render();
 }
 
 function moveCat(id, dir) {
-  const active = activeCats();
+  const cat = catById(id);
+  const active = activeCats().filter((c) => (c.parentId || '') === (cat.parentId || ''));
   const i = active.findIndex((c) => c.id === id);
   const other = active[i + dir];
   if (!other) return;
@@ -1226,15 +1431,25 @@ const ACTIONS = {
   shareSettle,
   settleAll,
   undoSettle,
-  newExpense: () => expenseSheet(parseHash().id, null),
+  newExpense: (el) => expenseSheet(parseHash().id, null, el.dataset.cat || ''),
   editExpense: (el) => expenseSheet(parseHash().id, state.expenses.find((e) => e.id === el.dataset.id)),
   saveExpense,
   deleteExpense,
   pickCat: (el) => {
+    const input = $sheet.querySelector('[name=categoryId]');
+    if (mainIdOf(input.value) === el.dataset.id) return; // ista kategorija: zadrži podkategoriju
     el.parentElement.querySelectorAll('.chip').forEach((c) => c.classList.toggle('on', c === el));
-    $sheet.querySelector('[name=categoryId]').value = el.dataset.id;
+    input.value = el.dataset.id;
+    $sheet.querySelector('.sub-cats').innerHTML = subChips(el.dataset.id, '');
+  },
+  pickSub: (el) => {
+    // ponovni dodir poništava podkategoriju (trošak ostaje samo u glavnoj kategoriji)
+    const on = !el.classList.contains('on');
+    el.parentElement.querySelectorAll('.chip').forEach((c) => c.classList.toggle('on', on && c === el));
+    $sheet.querySelector('[name=categoryId]').value = on ? el.dataset.id : mainIdOf(el.dataset.id);
   },
   newCat: () => categorySheet(null),
+  newSubCat: (el) => categorySheet(null, el.dataset.id),
   editCat: (el) => categorySheet(catById(el.dataset.id)),
   saveCat,
   deleteCat: (el) => deleteCat(el.dataset.id),

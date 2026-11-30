@@ -29,9 +29,9 @@ Progresivna web aplikacija (PWA): nema servera ni prijave. Podaci ostaju **samo 
 - **Putovanja**: `+` gore desno dodaje novo putovanje (naziv, od–do). Lista je poredana po datumu početka, najnovije prvo.
 - **Trošak**: uđi u putovanje i dodirni plavi `+` dolje desno. Datum je današnji, ali ga možeš promijeniti. Iznos možeš upisati kao `12,50`, `12.50` ili `1.234,50`.
 - **Uređivanje**: dodirni trošak da ga izmijeniš ili obrišeš. Olovka gore desno uređuje ili briše putovanje.
-- **Statistika**: kartica *Statistika* prikazuje tortni grafikon i tablicu troškova po kategorijama.
+- **Statistika**: kartica *Statistika* prikazuje tortni grafikon i tablicu troškova po glavnim kategorijama. Dodirni kategoriju: ako ima podkategorije, vidiš njihov grafikon i tablicu (pa dodirni podkategoriju za popis troškova), a ako nema, odmah vidiš popis njezinih troškova.
 - **Podjela troškova**: kartica *Podjela* u putovanju. Dodaj ljude (i sebe), a kod svakog troška biraj *Tko je platio* i *Za koga* (zadano se dijeli na jednake dijelove, a s *Točni iznosi* upisuješ koliko otpada na koga). Na vrhu kartice odmah piše *Tko kome duguje*, uz najmanji broj uplata, a *Podijeli* to šalje npr. u WhatsApp. Kad dugove riješite uživo, stisni *Podmiri*: gumb posivi i piše *Sve je podmireno*, a ti troškovi više ne ulaze u račun. Zadnje podmirenje možeš poništiti.
-- **Kategorije**: *Postavke (ikona gore lijevo)*. Kategorije možeš dodavati, preimenovati, mijenjati im boju i redoslijed. Ako obrišeš kategoriju koja se već koristi, postojeći troškovi ostaju u statistici, ali se kategorija više ne nudi za nove unose.
+- **Kategorije**: *Postavke (ikona gore lijevo)*. Kategorije možeš dodavati, preimenovati, mijenjati im boju i redoslijed. Svaka glavna kategorija može imati podkategorije (jedna razina, npr. *Hrana → Restorani, Brza hrana, Namirnice*): dodaješ ih tako da dodirneš glavnu kategoriju pa *Dodaj podkategoriju*. Boja podkategorije je automatski nijansa boje glavne kategorije. Kod unosa troška nakon glavne kategorije možeš odabrati i podkategoriju (nije obavezno). Ako obrišeš kategoriju koja se već koristi, postojeći troškovi ostaju u statistici, ali se kategorija više ne nudi za nove unose.
 
 ## Sigurnosna kopija
 
