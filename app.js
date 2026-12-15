@@ -46,6 +46,7 @@ const ICON = {
   download: svg('<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>'),
   upload: svg('<path d="M12 20V9M7 14l5-5 5 5M5 4h14"/>'),
   check: svg('<path d="m5 12 5 5 9-10"/>'),
+  share: svg('<path d="M12 3v12M8 7l4-4 4 4"/><path d="M8 11H6a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-8a1 1 0 0 0-1-1h-2"/>'),
   journal: svg('<path d="M6 3h12a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M8 3v18M12 8h4M12 12h4"/>'),
 };
 
@@ -577,7 +578,7 @@ function renderJournal(trip) {
     <header class="topbar">
       <a class="text-btn back-trunc" href="#/t/${encodeURIComponent(trip.id)}${tab}">${ICON.left}<span>${esc(trip.name)}</span></a>
       <div class="topbar-title"></div>
-      <span></span>
+      <button class="icon-btn" data-act="shareJournal" aria-label="Podijeli dnevnik kao PDF">${ICON.share}</button>
     </header>
     <h1 class="large-title">Dnevnik</h1>
     <div class="subtitle">${esc(trip.name)} · ${tripRange(trip)} · ${n} ${plural(n, 'dan', 'dana', 'dana')}</div>
@@ -612,6 +613,168 @@ function saveJournal() {
   closeSheet();
   render();
   toast('Spremljeno');
+}
+
+/* ---------------- Dnevnik kao PDF (za ispis) ----------------
+   Stranice se crtaju na canvas (sustavni font ima č, ć, đ, š, ž)
+   i spremaju kao slike u jednostavan PDF formata A4. Sve se radi
+   na mobitelu, bez interneta i bez vanjskih biblioteka. */
+const PDF_FONT = '-apple-system, "Helvetica Neue", Helvetica, Arial, sans-serif';
+
+function journalPages(trip) {
+  const W = 1240, H = 1754, M = 130, BOTTOM = H - 140; // A4 pri 150 dpi
+  const pages = [];
+  let ctx, y;
+  const newPage = () => {
+    const c = document.createElement('canvas');
+    c.width = W; c.height = H;
+    ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textBaseline = 'top';
+    pages.push(c);
+    y = M;
+  };
+  // prelamanje teksta u retke zadane širine
+  const wrap = (txt, font, width) => {
+    ctx.font = font;
+    const out = [];
+    for (const para of txt.split('\n')) {
+      if (!para.trim()) { out.push(''); continue; }
+      let line = '';
+      for (const word of para.split(/\s+/).filter(Boolean)) {
+        const test = line ? line + ' ' + word : word;
+        if (ctx.measureText(test).width <= width) { line = test; continue; }
+        if (line) out.push(line);
+        line = word;
+        while (ctx.measureText(line).width > width) { // predugačka riječ
+          let k = line.length - 1;
+          while (k > 1 && ctx.measureText(line.slice(0, k)).width > width) k--;
+          out.push(line.slice(0, k));
+          line = line.slice(k);
+        }
+      }
+      out.push(line);
+    }
+    return out;
+  };
+  const draw = (lines, font, color, lh) => {
+    for (const line of lines) {
+      if (y + lh > BOTTOM) newPage();
+      ctx.font = font;
+      ctx.fillStyle = color;
+      ctx.fillText(line, M, y);
+      y += lh;
+    }
+  };
+
+  newPage();
+  const n = tripDays(trip);
+  draw(wrap(trip.name, `700 60px ${PDF_FONT}`, W - 2 * M), `700 60px ${PDF_FONT}`, '#1c1c1e', 74);
+  draw([`Dnevnik · ${tripRange(trip)} · ${n} ${plural(n, 'dan', 'dana', 'dana')}`], `400 28px ${PDF_FONT}`, '#6e6e73', 40);
+  y += 24;
+  ctx.fillStyle = '#0b8f9c';
+  ctx.fillRect(M, y, W - 2 * M, 4);
+  y += 50;
+
+  const days = tripDates(trip);
+  const dates = [...days, ...Object.keys(trip.journal).filter((d) => !days.includes(d)).sort()]
+    .filter((d) => trip.journal[d]);
+  const HEAD = `700 30px ${PDF_FONT}`, BODY = `400 28px ${PDF_FONT}`, LH = 42;
+  for (const date of dates) {
+    const inTrip = days.includes(date);
+    const head = `${inTrip ? `${daysDiff(trip.start, date) + 1}. dan` : 'Izvan datuma putovanja'} · ${WEEKDAY[toDate(date).getDay()]}, ${dmy(date)}`;
+    const body = wrap(trip.journal[date].text, BODY, W - 2 * M);
+    if (y + 48 + LH * Math.min(2, body.length) > BOTTOM) newPage(); // naslov dana ne ostaje sam na dnu
+    draw([head], HEAD, '#0b8f9c', 48);
+    y += 6;
+    draw(body, BODY, '#1c1c1e', LH);
+    y += 44;
+  }
+
+  // podnožje s brojem stranice
+  pages.forEach((c, i) => {
+    const g = c.getContext('2d');
+    g.font = `400 22px ${PDF_FONT}`;
+    g.fillStyle = '#8e8e93';
+    g.textBaseline = 'alphabetic';
+    g.fillText(`Trip Drip · ${trip.name}`, M, H - 80);
+    const pn = `${i + 1} / ${pages.length}`;
+    g.fillText(pn, W - M - g.measureText(pn).width, H - 80);
+  });
+  return pages;
+}
+
+/** Minimalni PDF: svaka stranica je jedna JPEG slika preko cijele A4 stranice */
+function pagesToPdf(pages) {
+  const enc = new TextEncoder();
+  const chunks = [];
+  const offs = [];
+  let len = 0;
+  const add = (x) => { const b = typeof x === 'string' ? enc.encode(x) : x; chunks.push(b); len += b.length; };
+  const obj = (num, write) => { offs[num] = len; add(`${num} 0 obj\n`); write(); add('\nendobj\n'); };
+  const PW = 595.28, PH = 841.89;
+  add('%PDF-1.4\n%âãÏÓ\n');
+  const kids = pages.map((_, i) => `${3 + i * 3} 0 R`).join(' ');
+  obj(1, () => add('<< /Type /Catalog /Pages 2 0 R >>'));
+  obj(2, () => add(`<< /Type /Pages /Kids [${kids}] /Count ${pages.length} >>`));
+  pages.forEach((c, i) => {
+    const pg = 3 + i * 3, ct = pg + 1, im = pg + 2;
+    const bin = atob(c.toDataURL('image/jpeg', 0.88).split(',')[1]);
+    const jpg = new Uint8Array(bin.length);
+    for (let k = 0; k < bin.length; k++) jpg[k] = bin.charCodeAt(k);
+    const draw = `q ${PW} 0 0 ${PH} 0 0 cm /Im0 Do Q`;
+    obj(pg, () => add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PW} ${PH}] /Resources << /XObject << /Im0 ${im} 0 R >> >> /Contents ${ct} 0 R >>`));
+    obj(ct, () => add(`<< /Length ${draw.length} >>\nstream\n${draw}\nendstream`));
+    obj(im, () => {
+      add(`<< /Type /XObject /Subtype /Image /Width ${c.width} /Height ${c.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpg.length} >>\nstream\n`);
+      add(jpg);
+      add('\nendstream');
+    });
+  });
+  const size = 3 + pages.length * 3;
+  const xref = len;
+  add(`xref\n0 ${size}\n0000000000 65535 f \n`);
+  for (let k = 1; k < size; k++) add(`${String(offs[k]).padStart(10, '0')} 00000 n \n`);
+  add(`trailer\n<< /Size ${size} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+  return new Blob(chunks, { type: 'application/pdf' });
+}
+
+const fileSlug = (name) => name.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/đ/g, 'd').replace(/Đ/g, 'D')
+  .replace(/[^\w]+/g, '-').replace(/^-+|-+$/g, '').toLowerCase() || 'putovanje';
+
+let pendingPdf = null; // ako iOS odbije dijeljenje nakon izrade, dijeli se na novi dodir
+
+function sharePdfFile(file, title) {
+  return navigator.share({ files: [file], title });
+}
+
+function shareJournal() {
+  const trip = tripById(parseHash().id);
+  if (!Object.keys(trip.journal).length) { toast('Dnevnik je još prazan'); return; }
+  // sve se radi odmah (bez čekanja) da iOS dopusti dijeljenje na ovaj dodir
+  const file = new File([pagesToPdf(journalPages(trip))], `dnevnik-${fileSlug(trip.name)}.pdf`, { type: 'application/pdf' });
+  const title = `Dnevnik – ${trip.name}`;
+  const mobile = /iPhone|iPad|Android/i.test(navigator.userAgent);
+  if (mobile && navigator.canShare && navigator.canShare({ files: [file] })) {
+    sharePdfFile(file, title).catch((e) => {
+      if (e.name !== 'NotAllowedError') return;
+      pendingPdf = { file, title };
+      openSheet(`
+        <div class="sheet-head"><button class="text-btn" data-act="closeSheet">Zatvori</button><div class="sheet-title">Dnevnik</div><span></span></div>
+        <p class="hint">PDF je spreman.</p>
+        <button class="wide-btn primary pdf-btn" data-act="sharePendingPdf">${ICON.share} Podijeli PDF</button>`, { type: 'pdf' });
+    });
+    return;
+  }
+  const url = URL.createObjectURL(file);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = file.name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /* ---------------- Podjela (tko kome duguje) ---------------- */
@@ -1483,6 +1646,14 @@ const ACTIONS = {
   goJournal: () => { location.hash = `#/t/${encodeURIComponent(parseHash().id)}/journal`; },
   editJournal: (el) => journalSheet(tripById(parseHash().id), el.dataset.date),
   saveJournal,
+  shareJournal,
+  sharePendingPdf: () => {
+    if (!pendingPdf) return;
+    const { file, title } = pendingPdf;
+    pendingPdf = null;
+    closeSheet();
+    sharePdfFile(file, title).catch(() => {});
+  },
   saveTrip,
   deleteTrip,
   tab: (el) => {
