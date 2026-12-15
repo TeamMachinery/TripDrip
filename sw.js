@@ -1,6 +1,6 @@
 // Kad promijeniš bilo koju datoteku aplikacije, povećaj broj verzije
 // kako bi se nova verzija preuzela na mobitelu.
-const CACHE = 'tripdrip-v20';
+const CACHE = 'tripdrip-v21';
 const ASSETS = [
   './',
   './index.html',
