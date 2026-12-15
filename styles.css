@@ -116,6 +116,26 @@ svg { width: 22px; height: 22px; flex: none; }
 
 .large-title { font-size: 34px; font-weight: 700; letter-spacing: -.5px; line-height: 1.15; margin: 0 0 12px; overflow-wrap: anywhere; }
 .subtitle { color: var(--muted); font-size: 15px; margin: -8px 0 14px; }
+.nowrap { white-space: nowrap; }
+.title-edit { display: inline-grid; vertical-align: middle; width: 34px; height: 34px; margin: -4px 0 0 4px; }
+.title-edit svg { width: 20px; height: 20px; }
+.back-trunc { min-width: 0; max-width: 100%; }
+.back-trunc span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.topbar > .back-trunc { overflow: hidden; }
+
+/* ---------- Dnevnik ---------- */
+.journal { display: flex; flex-direction: column; gap: 10px; }
+.jday { text-align: left; display: flex; flex-direction: column; gap: 6px; width: 100%; background: var(--card); border-radius: 14px; padding: 13px 16px 15px; }
+.jday:active { background: var(--field); }
+.jday.today { box-shadow: 0 0 0 2px var(--accent); }
+.jday-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 14px; color: var(--muted); }
+.jday-head b { color: var(--text); font-weight: 600; }
+.jday-head .pill { margin: 0; }
+.jday-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
+.jday-ph { color: var(--muted); opacity: .75; font-size: 15px; }
+.jsheet-date { font-size: 15px; color: var(--muted); margin: 0 4px 10px; }
+.jsheet-date b { color: var(--text); }
+.field textarea.jtext { min-height: 32vh; line-height: 1.45; padding: 14px 0; }
 
 /* ---------- Lista putovanja ---------- */
 .trips { display: flex; flex-direction: column; gap: 10px; }

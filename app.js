@@ -46,6 +46,7 @@ const ICON = {
   download: svg('<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>'),
   upload: svg('<path d="M12 20V9M7 14l5-5 5 5M5 4h14"/>'),
   check: svg('<path d="m5 12 5 5 9-10"/>'),
+  journal: svg('<path d="M6 3h12a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M8 3v18M12 8h4M12 12h4"/>'),
 };
 
 /* ---------------- Pomoćne funkcije ---------------- */
@@ -178,10 +179,16 @@ function cleanTrip(t) {
       .map((r) => ({ from: r.from, to: r.to, amount: r.amount })),
     expenseIds: arr(x.expenseIds).filter(isId),
   }));
+  const journal = {};
+  if (obj(t.journal)) {
+    for (const [d, e] of Object.entries(t.journal)) {
+      if (RE_ISO.test(d) && obj(e) && typeof e.text === 'string' && e.text.trim()) journal[d] = { text: e.text.slice(0, 20000), at: num(e.at) };
+    }
+  }
   return {
     id: t.id, name: text(t.name, 60) || 'Putovanje', start: t.start,
     end: isIso(t.end) && t.end >= t.start ? t.end : t.start,
-    people, settlements, createdAt: num(t.createdAt),
+    people, settlements, journal, createdAt: num(t.createdAt),
   };
 }
 
@@ -347,6 +354,7 @@ const statsHref = (tripId, catId, subId) =>
 
 function parseHash() {
   const [view, id, sub, cat, subcat] = (location.hash.slice(1) || '/').split('/').filter(Boolean);
+  if (view === 't' && id && sub === 'journal') return { name: 'journal', id: decodeURIComponent(id) };
   if (view === 't' && id) {
     const r = { name: 'trip', id: decodeURIComponent(id), tab: ['stats', 'split'].includes(sub) ? sub : 'list' };
     if (r.tab === 'stats' && cat) {
@@ -371,6 +379,10 @@ function render() {
     if (!trip) return location.replace('#/');
     if (r.cat !== undefined) renderCategory(trip, r.cat, r.sub);
     else renderTrip(trip, r.tab);
+  } else if (r.name === 'journal') {
+    const trip = tripById(r.id);
+    if (!trip) return location.replace('#/');
+    renderJournal(trip);
   } else if (r.name === 'settings') {
     renderSettings();
   } else {
@@ -378,8 +390,11 @@ function render() {
   }
 
   // Povratak na prethodni ekran (npr. iz kategorije na statistiku) vraća i položaj
-  const back = key === 'home' || (viewKey.startsWith(key + '|'));
+  const back = key === 'home' || (viewKey.startsWith(key + '|'))
+    || (r.name === 'trip' && viewKey === `journal|${r.id}`);
   window.scrollTo(0, same ? y : back ? scrollMem.get(key) || 0 : 0);
+  // Dnevnik tijekom putovanja otvara se na današnjem danu
+  if (r.name === 'journal' && !same) document.querySelector('.jday.today')?.scrollIntoView({ block: 'center' });
   viewKey = key;
 }
 
@@ -435,7 +450,18 @@ function renderHome() {
 }
 
 /* ---------------- Putovanje ---------------- */
+/** Naziv putovanja s olovkom odmah iza zadnje riječi (olovka ne ide sama u novi red) */
+function titleWithEdit(name) {
+  const i = name.lastIndexOf(' ');
+  const head = i > 0 ? name.slice(0, i + 1) : '';
+  const last = i > 0 ? name.slice(i + 1) : name;
+  return `${esc(head)}<span class="nowrap">${esc(last)}<button class="icon-btn title-edit" data-act="editTrip" aria-label="Uredi putovanje">${ICON.pencil}</button></span>`;
+}
+
+let lastTripTab = 'list'; // na koju se karticu putovanja vraća iz dnevnika
+
 function renderTrip(trip, tab) {
+  lastTripTab = tab;
   const exps = tripExpenses(trip.id);
   const total = sum(exps);
   const n = tripDays(trip);
@@ -444,9 +470,9 @@ function renderTrip(trip, tab) {
     <header class="topbar">
       <a class="text-btn" href="#/">${ICON.left}Putovanja</a>
       <div class="topbar-title"></div>
-      <button class="icon-btn" data-act="editTrip" aria-label="Uredi putovanje">${ICON.pencil}</button>
+      <button class="icon-btn" data-act="goJournal" aria-label="Dnevnik">${ICON.journal}</button>
     </header>
-    <h1 class="large-title">${esc(trip.name)}</h1>
+    <h1 class="large-title">${titleWithEdit(trip.name)}</h1>
     <div class="subtitle">${tripRange(trip)} · ${n} ${plural(n, 'dan', 'dana', 'dana')}</div>
     <nav class="seg" role="tablist">
       <button role="tab" class="${tab === 'list' ? 'on' : ''}" data-act="tab" data-tab="list">Troškovi</button>
@@ -512,6 +538,80 @@ function dayGroups(trip, exps) {
         }).join('')}</div>
       </section>`;
     }).join('')}`;
+}
+
+/* ---------------- Dnevnik ---------------- */
+/** Svi datumi putovanja, od prvog do zadnjeg */
+function tripDates(t) {
+  const out = [];
+  const d = toDate(t.start);
+  const end = t.end || t.start;
+  for (let iso = t.start; iso <= end && out.length < 1000;) {
+    out.push(iso);
+    d.setDate(d.getDate() + 1);
+    iso = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+  return out;
+}
+
+function renderJournal(trip) {
+  const j = trip.journal;
+  const days = tripDates(trip);
+  // zapisi s datuma koji više nisu u putovanju (npr. nakon promjene datuma) ne nestaju
+  const extra = Object.keys(j).filter((d) => !days.includes(d)).sort();
+  const today = todayISO();
+  const n = tripDays(trip);
+  const box = (date, outside) => {
+    const e = j[date];
+    const dayNo = outside ? 0 : daysDiff(trip.start, date) + 1;
+    return `<button class="jday${e ? '' : ' blank'}${date === today ? ' today' : ''}" data-act="editJournal" data-date="${date}">
+      <span class="jday-head">
+        <span><b>${dayNo ? `${dayNo}. dan` : 'Izvan datuma putovanja'}</b> · ${WEEKDAY[toDate(date).getDay()]}, ${dmy(date)}</span>
+        ${date === today ? '<span class="pill now">Danas</span>' : ''}
+      </span>
+      ${e ? `<span class="jday-text">${esc(e.text)}</span>` : '<span class="jday-ph">Dodirni i zapiši kako je bilo…</span>'}
+    </button>`;
+  };
+  const tab = lastTripTab === 'list' ? '' : '/' + lastTripTab;
+  $app.innerHTML = `
+    <header class="topbar">
+      <a class="text-btn back-trunc" href="#/t/${encodeURIComponent(trip.id)}${tab}">${ICON.left}<span>${esc(trip.name)}</span></a>
+      <div class="topbar-title"></div>
+      <span></span>
+    </header>
+    <h1 class="large-title">Dnevnik</h1>
+    <div class="subtitle">${esc(trip.name)} · ${tripRange(trip)} · ${n} ${plural(n, 'dan', 'dana', 'dana')}</div>
+    <div class="journal">
+      ${days.map((d) => box(d, false)).join('')}
+      ${extra.map((d) => box(d, true)).join('')}
+    </div>`;
+}
+
+function journalSheet(trip, date) {
+  const e = trip.journal[date];
+  const inTrip = date >= trip.start && date <= (trip.end || trip.start);
+  const el = openSheet(`
+    ${sheetHead('Dnevnik', 'saveJournal')}
+    <form class="form" data-submit="saveJournal" autocomplete="off">
+      <div class="jsheet-date"><b>${inTrip ? `${daysDiff(trip.start, date) + 1}. dan` : 'Izvan datuma putovanja'}</b> · ${WEEKDAY[toDate(date).getDay()]}, ${dmy(date)}</div>
+      <div class="form-group">
+        <label class="field"><textarea class="jtext" name="text" placeholder="Gdje ste bili, što ste radili, što ste jeli…" maxlength="20000">${esc(e?.text || '')}</textarea></label>
+      </div>
+    </form>`, { type: 'journal', tripId: trip.id, date });
+  const ta = el.querySelector('textarea');
+  ta.focus({ preventScroll: true });
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+}
+
+function saveJournal() {
+  const trip = tripById(sheetCtx.tripId);
+  const txt = $sheet.querySelector('[name=text]').value.trim();
+  if (txt) trip.journal[sheetCtx.date] = { text: txt, at: Date.now() };
+  else delete trip.journal[sheetCtx.date]; // prazan zapis: dan ostaje, samo bez teksta
+  save();
+  closeSheet();
+  render();
+  toast('Spremljeno');
 }
 
 /* ---------------- Podjela (tko kome duguje) ---------------- */
@@ -980,7 +1080,7 @@ function saveTrip() {
     closeSheet();
     render();
   } else {
-    const t = { id: uid(), name, start, end, people: [], settlements: [], createdAt: Date.now() };
+    const t = { id: uid(), name, start, end, people: [], settlements: [], journal: {}, createdAt: Date.now() };
     state.trips.push(t);
     save();
     closeSheet(true);
@@ -991,8 +1091,10 @@ function saveTrip() {
 async function deleteTrip() {
   const trip = tripById(sheetCtx.id);
   const n = tripExpenses(trip.id).length;
+  const jn = Object.keys(trip.journal).length;
+  const parts = [n ? `${n} ${plural(n, 'trošak', 'troška', 'troškova')}` : '', jn ? 'dnevnik' : ''].filter(Boolean);
   const ok = await confirmDialog(`Obrisati „${trip.name}”?`,
-    n ? `Obrisat će se i ${n} ${plural(n, 'trošak', 'troška', 'troškova')}. Ovo se ne može poništiti.` : 'Ovo se ne može poništiti.');
+    parts.length ? `Obrisat će se i ${parts.join(' i ')}. Ovo se ne može poništiti.` : 'Ovo se ne može poništiti.');
   if (!ok) return;
   state.trips = state.trips.filter((t) => t.id !== trip.id);
   state.expenses = state.expenses.filter((e) => e.tripId !== trip.id);
@@ -1378,6 +1480,9 @@ const ACTIONS = {
   goSettings: () => { location.hash = '#/settings'; },
   newTrip: () => tripSheet(null),
   editTrip: () => tripSheet(tripById(parseHash().id)),
+  goJournal: () => { location.hash = `#/t/${encodeURIComponent(parseHash().id)}/journal`; },
+  editJournal: (el) => journalSheet(tripById(parseHash().id), el.dataset.date),
+  saveJournal,
   saveTrip,
   deleteTrip,
   tab: (el) => {
